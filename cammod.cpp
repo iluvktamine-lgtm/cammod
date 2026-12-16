@@ -15,15 +15,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <stdarg.h>
 #include <string.h>
 
 #define TAG "cammod"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+static int g_lines = 0;
+static void Log(const char* fmt, ...) {
+    char buf[320]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
+    if (g_lines++ > 400) return;            // batasi ukuran file log
+    mkdir("/sdcard/Android/data/com.Rmoto.online/files", 0777);
+    static const char* paths[] = {"/sdcard/Download/cammod_log.txt",
+                                  "/sdcard/Android/data/com.Rmoto.online/files/cammod_log.txt"};
+    for (const char* p : paths) { FILE* f = fopen(p, "a"); if (f) { fprintf(f, "%s\n", buf); fclose(f); } }
+}
+#define LOGI(...) Log(__VA_ARGS__)
 
 static const uintptr_t RVA_CHASE    = 0x2926330;
 static const uintptr_t RVA_CHASE_NW = 0x2933A48;
 static const int OFF_RIDER = 0x48;    // GameManager.rider
 static const int OFF_LEAN  = 0x110;   // RiderRig.lean
+static const int OFF_LEANV = 0x8A4;   // GameManager.leanV
 
 // ---- pengaturan (bisa diubah lewat file teks, lihat LoadCfg) ----
 static struct {
@@ -32,11 +45,13 @@ static struct {
     float tau     = 0.15f;  // detik, makin besar makin halus/lambat
     float sign    = 1.0f;   // ganti ke -1 kalau arah geser terbalik
     float leanRef = 0.0f;   // 0 = kalibrasi otomatis dari puncak lean
-    int   log     = 1;      // 1 = tulis nilai lean ke logcat (untuk kalibrasi)
+    int   log     = 1;      // 1 = tulis nilai lean ke log (untuk kalibrasi)
+    int   src     = 0;      // sumber lean: 0 = RiderRig.lean, 1 = GameManager.leanV
 } C;
 
 static void LoadCfg() {
-    FILE* f = fopen("/sdcard/Android/data/com.Rmoto.online/files/cammod.txt", "r");
+    FILE* f = fopen("/sdcard/Download/cammod.txt", "r");
+    if (!f) f = fopen("/sdcard/Android/data/com.Rmoto.online/files/cammod.txt", "r");
     if (!f) return;
     char k[64]; float v;
     while (fscanf(f, " %63[^=]=%f", k, &v) == 2) {
@@ -46,6 +61,7 @@ static void LoadCfg() {
         else if (!strcmp(k, "sign")) C.sign = v;
         else if (!strcmp(k, "leanRef")) C.leanRef = v;
         else if (!strcmp(k, "log")) C.log = (int)v;
+        else if (!strcmp(k, "src")) C.src = (int)v;
     }
     fclose(f);
 }
@@ -73,34 +89,35 @@ static ChaseFn orig_chase = nullptr, orig_chase_nw = nullptr;
 static inline float clampf(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
 
 // hitung offset otomatis lalu tempelkan ke CamCfg.side selama kamera di-update
-static void Apply(ChaseFn orig, void* self, float rdt, float by, float fx, float fz, bool racing, void* mi) {
+static int g_calls[2] = {0, 0};
+static void Apply(int id, ChaseFn orig, void* self, float rdt, float by, float fx, float fz, bool racing, void* mi) {
     float saved = 0.f; bool patched = false;
-    if (C.enable && racing && g_sideField && self) {
+    int n = ++g_calls[id];
+    if (C.enable && g_sideField && self) {
         void* rider = *(void**)((char*)self + OFF_RIDER);
-        if (rider) {
-            float lean = *(float*)((char*)rider + OFF_LEAN);
-            if (isfinite(lean)) {
-                if (fabsf(lean) > g_peak) g_peak = fabsf(lean);
-                float ref = C.leanRef > 0.f ? C.leanRef : g_peak;
-                float target = clampf(lean / ref, -1.f, 1.f) * C.gain * C.sign;
-                float a = (C.tau > 0.001f && rdt > 0.f) ? 1.f - expf(-rdt / C.tau) : 1.f;
-                g_auto += (target - g_auto) * a;
-                g_get(g_sideField, &saved);
-                float nv = saved + g_auto;
-                g_set(g_sideField, &nv);
-                patched = true;
-                if (C.log && (++g_tick % 120) == 0)
-                    LOGI("lean=%.3f peak=%.3f auto=%.3f side=%.3f", lean, g_peak, g_auto, saved);
-            }
+        float leanRig = rider ? *(float*)((char*)rider + OFF_LEAN) : 0.f;
+        float leanV   = *(float*)((char*)self + OFF_LEANV);
+        float lean = C.src == 1 ? leanV : leanRig;
+        if (C.log && (n <= 3 || n % 120 == 0))
+            LOGI("fn=%d call#%d racing=%d rider=%p leanRig=%.4f leanV=%.4f peak=%.3f auto=%.3f",
+                 id, n, (int)racing, rider, leanRig, leanV, g_peak, g_auto);
+        if (isfinite(lean)) {
+            if (fabsf(lean) > g_peak) g_peak = fabsf(lean);
+            float ref = C.leanRef > 0.f ? C.leanRef : g_peak;
+            float target = clampf(lean / ref, -1.f, 1.f) * C.gain * C.sign;
+            float a = (C.tau > 0.001f && rdt > 0.f) ? 1.f - expf(-rdt / C.tau) : 1.f;
+            g_auto += (target - g_auto) * a;
+            g_get(g_sideField, &saved);
+            float nv = saved + g_auto;
+            g_set(g_sideField, &nv);
+            patched = true;
         }
-    } else {
-        g_auto *= 0.9f;
     }
     orig(self, rdt, by, fx, fz, racing, mi);
     if (patched) g_set(g_sideField, &saved);   // kembalikan nilai manual
 }
-static void hook_chase(void* s, float a, float b, float c, float d, bool r, void* mi)    { Apply(orig_chase,    s, a, b, c, d, r, mi); }
-static void hook_chase_nw(void* s, float a, float b, float c, float d, bool r, void* mi) { Apply(orig_chase_nw, s, a, b, c, d, r, mi); }
+static void hook_chase(void* s, float a, float b, float c, float d, bool r, void* mi)    { Apply(0, orig_chase,    s, a, b, c, d, r, mi); }
+static void hook_chase_nw(void* s, float a, float b, float c, float d, bool r, void* mi) { Apply(1, orig_chase_nw, s, a, b, c, d, r, mi); }
 
 
 // ---- inline hook ARM64 buatan sendiri (tanpa library tambahan) ----
@@ -139,6 +156,7 @@ static bool InstallHook(void* target, void* hook, void** orig, const uint32_t ex
 
 static void* worker(void*) {
     LoadCfg();
+    LOGI("cammod dimuat. enable=%d gain=%.2f tau=%.2f sign=%.0f src=%d", C.enable, C.gain, C.tau, C.sign, C.src);
     // libil2cpp.so biasanya di-dlopen secara lokal, jadi dlsym(RTLD_DEFAULT) belum tentu menemukannya.
     // Ambil handle-nya langsung (RTLD_NOLOAD = hanya kalau sudah termuat), dengan RTLD_DEFAULT sebagai cadangan.
     void* h = nullptr;
