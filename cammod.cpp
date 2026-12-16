@@ -139,16 +139,25 @@ static bool InstallHook(void* target, void* hook, void** orig, const uint32_t ex
 
 static void* worker(void*) {
     LoadCfg();
+    // libil2cpp.so biasanya di-dlopen secara lokal, jadi dlsym(RTLD_DEFAULT) belum tentu menemukannya.
+    // Ambil handle-nya langsung (RTLD_NOLOAD = hanya kalau sudah termuat), dengan RTLD_DEFAULT sebagai cadangan.
+    void* h = nullptr;
     t_domain_get dg = nullptr;
-    for (int i = 0; i < 600 && !dg; i++) { dg = (t_domain_get)dlsym(RTLD_DEFAULT, "il2cpp_domain_get"); if (!dg) usleep(100000); }
+    for (int i = 0; i < 1200 && !dg; i++) {
+        if (!h) h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+        if (h) dg = (t_domain_get)dlsym(h, "il2cpp_domain_get");
+        if (!dg) dg = (t_domain_get)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+        if (!dg) usleep(100000);
+    }
     if (!dg) { LOGI("il2cpp tidak ditemukan"); return nullptr; }
-    auto get_asm   = (t_domain_get_assemblies)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
-    auto asm_img   = (t_assembly_get_image)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
-    auto img_name  = (t_image_get_name)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
-    auto cls_name  = (t_class_from_name)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
-    auto cls_field = (t_class_get_field)dlsym(RTLD_DEFAULT, "il2cpp_class_get_field_from_name");
-    g_get = (t_static_get)dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
-    g_set = (t_static_set)dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
+    auto S = [&](const char* n) -> void* { void* p = h ? dlsym(h, n) : nullptr; return p ? p : dlsym(RTLD_DEFAULT, n); };
+    auto get_asm   = (t_domain_get_assemblies)S("il2cpp_domain_get_assemblies");
+    auto asm_img   = (t_assembly_get_image)S("il2cpp_assembly_get_image");
+    auto img_name  = (t_image_get_name)S("il2cpp_image_get_name");
+    auto cls_name  = (t_class_from_name)S("il2cpp_class_from_name");
+    auto cls_field = (t_class_get_field)S("il2cpp_class_get_field_from_name");
+    g_get = (t_static_get)S("il2cpp_field_static_get_value");
+    g_set = (t_static_set)S("il2cpp_field_static_set_value");
     if (!get_asm || !asm_img || !img_name || !cls_name || !cls_field || !g_get || !g_set) { LOGI("API il2cpp tidak lengkap"); return nullptr; }
 
     void* image = nullptr;
