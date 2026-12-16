@@ -42,15 +42,19 @@ static const int OFF_LEANV = 0x8A4;   // GameManager.leanV
 
 // ---- pengaturan (bisa diubah lewat file teks, lihat LoadCfg) ----
 static struct {
-    int   enable  = 1;
-    float gain    = 0.5f;   // batas geser: -gain .. +gain
-    float tau     = 0.15f;  // detik, makin besar makin halus/lambat
-    float sign    = 1.0f;   // ganti ke -1 kalau arah geser terbalik
-    float leanRef = 0.0f;   // 0 = kalibrasi otomatis dari puncak lean
-    int   log     = 1;      // 1 = tulis nilai lean ke log (untuk kalibrasi)
-    int   probe   = 1;      // 1 = TES: geser kamera tetap +0.4 (tanpa lean) supaya terlihat jelas. Set 0 setelah terbukti jalan
-    int   src     = 0;      // sumber lean: 0 = RiderRig.lean, 1 = GameManager.leanV
+    int   enable   = 1;     // 0 = kamera default game (fitur mati)
+    float gain     = 0.5f;  // batas geser: -gain .. +gain
+    float delay    = 0.30f; // detik: jeda antara motor miring dan kamera mulai bergeser
+    float tau      = 0.70f; // detik: kehalusan/kelambatan gerak (ease-in/out). Makin besar makin lambat
+    float rate     = 0.60f; // batas kecepatan geser (satuan/detik). 0 = tanpa batas
+    float deadzone = 0.12f; // kemiringan di bawah ini (0..1) diabaikan
+    float sign     = 1.0f;  // ganti ke -1 kalau arah geser terbalik
+    float leanRef  = 0.0f;  // 0 = kalibrasi otomatis dari puncak lean
+    int   src      = 0;     // sumber lean: 0 = RiderRig.lean, 1 = GameManager.leanV
+    int   probe    = 0;     // 1 = TES: geser tetap +0.4 (untuk uji hook)
+    int   log      = 0;     // 1 = tulis log
 } C;
+
 
 static void LoadCfg() {
     FILE* f = fopen("/sdcard/Android/media/com.Rmoto.online/cammod.txt", "r");
@@ -62,6 +66,9 @@ static void LoadCfg() {
         if (!strcmp(k, "enable")) C.enable = (int)v;
         else if (!strcmp(k, "gain")) C.gain = v;
         else if (!strcmp(k, "tau")) C.tau = v;
+        else if (!strcmp(k, "delay")) C.delay = v;
+        else if (!strcmp(k, "rate")) C.rate = v;
+        else if (!strcmp(k, "deadzone")) C.deadzone = v;
         else if (!strcmp(k, "sign")) C.sign = v;
         else if (!strcmp(k, "leanRef")) C.leanRef = v;
         else if (!strcmp(k, "log")) C.log = (int)v;
@@ -121,25 +128,52 @@ static void ResolveField() {
 
 // hitung offset otomatis lalu tempelkan ke CamCfg.side selama kamera di-update
 static int g_calls[2] = {0, 0};
+static float g_vel = 0.f, g_time = 0.f;
+static const int HN = 1024;                      // riwayat lean untuk fitur delay
+static float h_t[HN], h_v[HN]; static int h_head = 0, h_cnt = 0;
+static void HPush(float t, float v) { h_t[h_head] = t; h_v[h_head] = v; h_head = (h_head + 1) % HN; if (h_cnt < HN) h_cnt++; }
+static float HDelayed(float tq) {                // nilai terbaru yang waktunya <= tq (0 bila belum ada)
+    for (int i = 0; i < h_cnt; i++) { int k = (h_head - 1 - i + HN) % HN; if (h_t[k] <= tq) return h_v[k]; }
+    return 0.f;
+}
+// seperti Mathf.SmoothDamp di Unity: gerak mulus, mulai pelan, berhenti pelan
+static float SmoothDamp(float cur, float tgt, float& vel, float smooth, float dt, float maxSpeed) {
+    smooth = smooth < 0.0001f ? 0.0001f : smooth;
+    float omega = 2.f / smooth, x = omega * dt;
+    float e = 1.f / (1.f + x + 0.48f * x * x + 0.235f * x * x * x);
+    float change = cur - tgt, orig = tgt;
+    float maxChange = maxSpeed * smooth;
+    change = clampf(change, -maxChange, maxChange);
+    tgt = cur - change;
+    float temp = (vel + omega * change) * dt;
+    vel = (vel - omega * temp) * e;
+    float out = tgt + (change + temp) * e;
+    if ((orig - cur > 0.f) == (out > orig)) { out = orig; vel = 0.f; }
+    return out;
+}
 static void Apply(int id, ChaseFn orig, void* self, float rdt, float by, float fx, float fz, bool racing, void* mi) {
     if (!g_resolved) ResolveField();
     float saved = 0.f; bool patched = false;
     int n = ++g_calls[id];
     if (C.enable && g_sideField && self) {
+        float dt = rdt; if (!(dt > 0.f)) dt = 0.016f; if (dt > 0.1f) dt = 0.1f;
+        g_time += dt;
         void* rider = *(void**)((char*)self + OFF_RIDER);
         float leanRig = rider ? *(float*)((char*)rider + OFF_LEAN) : 0.f;
         float leanV   = *(float*)((char*)self + OFF_LEANV);
         float lean = C.src == 1 ? leanV : leanRig;
         if (C.log && (n <= 3 || n % 120 == 0))
-            LOGI("fn=%d call#%d racing=%d rider=%p leanRig=%.4f leanV=%.4f peak=%.3f auto=%.3f",
-                 id, n, (int)racing, rider, leanRig, leanV, g_peak, g_auto);
+            LOGI("fn=%d call#%d racing=%d leanRig=%.4f leanV=%.4f peak=%.3f auto=%.3f", id, n, (int)racing, leanRig, leanV, g_peak, g_auto);
         if (isfinite(lean)) {
             if (fabsf(lean) > g_peak) g_peak = fabsf(lean);
             float ref = C.leanRef > 0.f ? C.leanRef : g_peak;
-            float target = clampf(lean / ref, -1.f, 1.f) * C.gain * C.sign;
+            HPush(g_time, clampf(lean / ref, -1.f, 1.f));
+            float d = HDelayed(g_time - C.delay);          // 1) tunda
+            float ad = fabsf(d);
+            float eff = ad <= C.deadzone ? 0.f : (ad - C.deadzone) / (1.f - C.deadzone);   // 2) dead zone
+            float target = (d < 0.f ? -eff : eff) * C.gain * C.sign;
             if (C.probe) target = 0.4f;
-            float a = (C.tau > 0.001f && rdt > 0.f) ? 1.f - expf(-rdt / C.tau) : 1.f;
-            g_auto += (target - g_auto) * a;
+            g_auto = SmoothDamp(g_auto, target, g_vel, C.tau, dt, C.rate > 0.f ? C.rate : 1e9f);   // 3) gerak lambat
             g_get(g_sideField, &saved);
             float nv = saved + g_auto;
             g_set(g_sideField, &nv);
@@ -189,7 +223,7 @@ static bool InstallHook(void* target, void* hook, void** orig, const uint32_t ex
 
 static void* worker(void*) {
     LoadCfg();
-    LOGI("cammod dimuat. enable=%d gain=%.2f tau=%.2f sign=%.0f src=%d probe=%d", C.enable, C.gain, C.tau, C.sign, C.src, C.probe);
+    LOGI("cammod dimuat. enable=%d gain=%.2f delay=%.2f tau=%.2f rate=%.2f dz=%.2f sign=%.0f src=%d probe=%d", C.enable, C.gain, C.delay, C.tau, C.rate, C.deadzone, C.sign, C.src, C.probe);
     // tunggu libil2cpp.so termuat (RTLD_NOLOAD = tidak memuat, hanya mengambil handle bila sudah ada)
     void* h = nullptr;
     for (int i = 0; i < 3000 && !h; i++) {
