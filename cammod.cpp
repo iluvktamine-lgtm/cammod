@@ -93,9 +93,36 @@ static ChaseFn orig_chase = nullptr, orig_chase_nw = nullptr;
 
 static inline float clampf(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
 
+// ---- API il2cpp: di thread worker hanya di-dlsym (tidak dipanggil). Pemanggilan pertama terjadi
+// ---- di thread game saat kamera pertama kali di-update, ketika runtime il2cpp pasti sudah siap.
+static t_domain_get g_dg = nullptr;
+static t_domain_get_assemblies g_get_asm = nullptr;
+static t_assembly_get_image g_asm_img = nullptr;
+static t_image_get_name g_img_name = nullptr;
+static t_class_from_name g_cls_name = nullptr;
+static t_class_get_field g_cls_field = nullptr;
+static bool g_resolved = false;
+static void ResolveField() {
+    g_resolved = true;
+    if (!g_dg || !g_get_asm || !g_asm_img || !g_img_name || !g_cls_name || !g_cls_field || !g_get || !g_set) {
+        LOGI("API il2cpp tidak lengkap"); return;
+    }
+    size_t n = 0; void** as = g_get_asm(g_dg(), &n);
+    void* image = nullptr;
+    for (size_t k = 0; k < n && as; k++) {
+        void* im = g_asm_img(as[k]);
+        if (im && !strcmp(g_img_name(im), "Assembly-CSharp.dll")) { image = im; break; }
+    }
+    if (!image) { LOGI("Assembly-CSharp tidak ditemukan (n=%zu)", n); return; }
+    void* camcfg = g_cls_name(image, "", "CamCfg");
+    g_sideField = camcfg ? g_cls_field(camcfg, "side") : nullptr;
+    LOGI("CamCfg.side field=%p", g_sideField);
+}
+
 // hitung offset otomatis lalu tempelkan ke CamCfg.side selama kamera di-update
 static int g_calls[2] = {0, 0};
 static void Apply(int id, ChaseFn orig, void* self, float rdt, float by, float fx, float fz, bool racing, void* mi) {
+    if (!g_resolved) ResolveField();
     float saved = 0.f; bool patched = false;
     int n = ++g_calls[id];
     if (C.enable && g_sideField && self) {
@@ -163,48 +190,31 @@ static bool InstallHook(void* target, void* hook, void** orig, const uint32_t ex
 static void* worker(void*) {
     LoadCfg();
     LOGI("cammod dimuat. enable=%d gain=%.2f tau=%.2f sign=%.0f src=%d probe=%d", C.enable, C.gain, C.tau, C.sign, C.src, C.probe);
-    // libil2cpp.so biasanya di-dlopen secara lokal, jadi dlsym(RTLD_DEFAULT) belum tentu menemukannya.
-    // Ambil handle-nya langsung (RTLD_NOLOAD = hanya kalau sudah termuat), dengan RTLD_DEFAULT sebagai cadangan.
+    // tunggu libil2cpp.so termuat (RTLD_NOLOAD = tidak memuat, hanya mengambil handle bila sudah ada)
     void* h = nullptr;
-    t_domain_get dg = nullptr;
-    for (int i = 0; i < 1200 && !dg; i++) {
-        if (!h) h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
-        if (h) dg = (t_domain_get)dlsym(h, "il2cpp_domain_get");
-        if (!dg) dg = (t_domain_get)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-        if (!dg) usleep(100000);
+    for (int i = 0; i < 3000 && !h; i++) {
+        h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+        if (!h) usleep(100000);
     }
-    if (!dg) { LOGI("il2cpp tidak ditemukan"); return nullptr; }
-    auto S = [&](const char* n) -> void* { void* p = h ? dlsym(h, n) : nullptr; return p ? p : dlsym(RTLD_DEFAULT, n); };
-    auto get_asm   = (t_domain_get_assemblies)S("il2cpp_domain_get_assemblies");
-    auto asm_img   = (t_assembly_get_image)S("il2cpp_assembly_get_image");
-    auto img_name  = (t_image_get_name)S("il2cpp_image_get_name");
-    auto cls_name  = (t_class_from_name)S("il2cpp_class_from_name");
-    auto cls_field = (t_class_get_field)S("il2cpp_class_get_field_from_name");
-    g_get = (t_static_get)S("il2cpp_field_static_get_value");
-    g_set = (t_static_set)S("il2cpp_field_static_set_value");
-    if (!get_asm || !asm_img || !img_name || !cls_name || !cls_field || !g_get || !g_set) { LOGI("API il2cpp tidak lengkap"); return nullptr; }
+    if (!h) { LOGI("libil2cpp.so tidak termuat"); return nullptr; }
+    sleep(3);   // beri waktu loader menyelesaikan pemuatan
+    g_dg       = (t_domain_get)dlsym(h, "il2cpp_domain_get");
+    g_get_asm  = (t_domain_get_assemblies)dlsym(h, "il2cpp_domain_get_assemblies");
+    g_asm_img  = (t_assembly_get_image)dlsym(h, "il2cpp_assembly_get_image");
+    g_img_name = (t_image_get_name)dlsym(h, "il2cpp_image_get_name");
+    g_cls_name = (t_class_from_name)dlsym(h, "il2cpp_class_from_name");
+    g_cls_field= (t_class_get_field)dlsym(h, "il2cpp_class_get_field_from_name");
+    g_get      = (t_static_get)dlsym(h, "il2cpp_field_static_get_value");
+    g_set      = (t_static_set)dlsym(h, "il2cpp_field_static_set_value");
+    if (!g_dg) { LOGI("il2cpp_domain_get tidak ditemukan"); return nullptr; }
 
-    void* image = nullptr;
-    for (int i = 0; i < 600 && !image; i++) {           // tunggu sampai Assembly-CSharp termuat
-        size_t n = 0; void** as = get_asm(dg(), &n);
-        for (size_t k = 0; k < n; k++) {
-            void* im = asm_img(as[k]);
-            if (im && !strcmp(img_name(im), "Assembly-CSharp.dll")) { image = im; break; }
-        }
-        if (!image) usleep(200000);
-    }
-    if (!image) { LOGI("Assembly-CSharp tidak ditemukan"); return nullptr; }
-    void* camcfg = cls_name(image, "", "CamCfg");
-    g_sideField = camcfg ? cls_field(camcfg, "side") : nullptr;
-    if (!g_sideField) { LOGI("CamCfg.side tidak ditemukan"); return nullptr; }
-
-    Dl_info info; dladdr((void*)dg, &info);
+    Dl_info info; dladdr((void*)g_dg, &info);
     uintptr_t base = (uintptr_t)info.dli_fbase;
     static const uint32_t EXP_CHASE[4]    = {0xd10403ff, 0x6d063bef, 0x6d0733ed, 0x6d082beb};
     static const uint32_t EXP_CHASE_NW[4] = {0xd10243ff, 0x6d023bef, 0x6d0333ed, 0x6d042beb};
     bool ok1 = InstallHook((void*)(base + RVA_CHASE),    (void*)hook_chase,    (void**)&orig_chase,    EXP_CHASE);
     bool ok2 = InstallHook((void*)(base + RVA_CHASE_NW), (void*)hook_chase_nw, (void**)&orig_chase_nw, EXP_CHASE_NW);
-    LOGI("hook ChaseCamera=%d ChaseCameraNoWob=%d base=%p gain=%.2f tau=%.2f sign=%.0f", ok1, ok2, (void*)base, C.gain, C.tau, C.sign);
+    LOGI("hook ChaseCamera=%d ChaseCameraNoWob=%d base=%p", ok1, ok2, (void*)base);
     return nullptr;
 }
 
