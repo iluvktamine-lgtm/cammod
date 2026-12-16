@@ -25,8 +25,10 @@ static void Log(const char* fmt, ...) {
     char buf[320]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s", buf);
     if (g_lines++ > 400) return;            // batasi ukuran file log
+    mkdir("/sdcard/Android/media/com.Rmoto.online", 0777);
     mkdir("/sdcard/Android/data/com.Rmoto.online/files", 0777);
-    static const char* paths[] = {"/sdcard/Download/cammod_log.txt",
+    static const char* paths[] = {"/sdcard/Android/media/com.Rmoto.online/cammod_log.txt",
+                                  "/sdcard/Download/cammod_log.txt",
                                   "/sdcard/Android/data/com.Rmoto.online/files/cammod_log.txt"};
     for (const char* p : paths) { FILE* f = fopen(p, "a"); if (f) { fprintf(f, "%s\n", buf); fclose(f); } }
 }
@@ -46,11 +48,13 @@ static struct {
     float sign    = 1.0f;   // ganti ke -1 kalau arah geser terbalik
     float leanRef = 0.0f;   // 0 = kalibrasi otomatis dari puncak lean
     int   log     = 1;      // 1 = tulis nilai lean ke log (untuk kalibrasi)
+    int   probe   = 1;      // 1 = TES: geser kamera tetap +0.4 (tanpa lean) supaya terlihat jelas. Set 0 setelah terbukti jalan
     int   src     = 0;      // sumber lean: 0 = RiderRig.lean, 1 = GameManager.leanV
 } C;
 
 static void LoadCfg() {
-    FILE* f = fopen("/sdcard/Download/cammod.txt", "r");
+    FILE* f = fopen("/sdcard/Android/media/com.Rmoto.online/cammod.txt", "r");
+    if (!f) f = fopen("/sdcard/Download/cammod.txt", "r");
     if (!f) f = fopen("/sdcard/Android/data/com.Rmoto.online/files/cammod.txt", "r");
     if (!f) return;
     char k[64]; float v;
@@ -62,6 +66,7 @@ static void LoadCfg() {
         else if (!strcmp(k, "leanRef")) C.leanRef = v;
         else if (!strcmp(k, "log")) C.log = (int)v;
         else if (!strcmp(k, "src")) C.src = (int)v;
+        else if (!strcmp(k, "probe")) C.probe = (int)v;
     }
     fclose(f);
 }
@@ -105,6 +110,7 @@ static void Apply(int id, ChaseFn orig, void* self, float rdt, float by, float f
             if (fabsf(lean) > g_peak) g_peak = fabsf(lean);
             float ref = C.leanRef > 0.f ? C.leanRef : g_peak;
             float target = clampf(lean / ref, -1.f, 1.f) * C.gain * C.sign;
+            if (C.probe) target = 0.4f;
             float a = (C.tau > 0.001f && rdt > 0.f) ? 1.f - expf(-rdt / C.tau) : 1.f;
             g_auto += (target - g_auto) * a;
             g_get(g_sideField, &saved);
@@ -156,7 +162,7 @@ static bool InstallHook(void* target, void* hook, void** orig, const uint32_t ex
 
 static void* worker(void*) {
     LoadCfg();
-    LOGI("cammod dimuat. enable=%d gain=%.2f tau=%.2f sign=%.0f src=%d", C.enable, C.gain, C.tau, C.sign, C.src);
+    LOGI("cammod dimuat. enable=%d gain=%.2f tau=%.2f sign=%.0f src=%d probe=%d", C.enable, C.gain, C.tau, C.sign, C.src, C.probe);
     // libil2cpp.so biasanya di-dlopen secara lokal, jadi dlsym(RTLD_DEFAULT) belum tentu menemukannya.
     // Ambil handle-nya langsung (RTLD_NOLOAD = hanya kalau sudah termuat), dengan RTLD_DEFAULT sebagai cadangan.
     void* h = nullptr;
