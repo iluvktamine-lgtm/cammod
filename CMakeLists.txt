@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.18)
+project(cammod CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_library(cammod SHARED cammod.cpp)
+target_link_libraries(cammod log dl)
+target_link_options(cammod PRIVATE -Wl,-z,max-page-size=16384)
